@@ -1,26 +1,19 @@
 import string
 import re
 import time
-import spacy
+import math
+from collections import Counter
 import nltk
 from nltk.tokenize import sent_tokenize, word_tokenize
 from nltk.corpus import stopwords
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
+from nltk.stem import WordNetLemmatizer
 
 # Download NLTK data silently
 nltk.download('punkt', quiet=True)
 nltk.download('punkt_tab', quiet=True)
 nltk.download('stopwords', quiet=True)
 nltk.download('averaged_perceptron_tagger', quiet=True)
-
-# Load spaCy model
-try:
-    nlp = spacy.load("en_core_web_sm")
-except OSError:
-    from spacy.cli import download
-    download("en_core_web_sm")
-    nlp = spacy.load("en_core_web_sm")
+nltk.download('wordnet', quiet=True)
 
 # ─── Curated skill/technology keywords ───
 TECH_SKILLS = {
@@ -65,14 +58,18 @@ EDUCATION_LEVELS = {
 }
 
 
-def preprocess_spacy(text):
-    """Use spaCy for lemmatization and stop word removal."""
-    doc = nlp(text.lower())
-    tokens = [
-        token.lemma_ for token in doc
-        if not token.is_stop and not token.is_punct and not token.is_space and len(token.text) > 1
+def preprocess_text(text):
+    """Use NLTK for lemmatization and stop word removal."""
+    lemmatizer = WordNetLemmatizer()
+    stop_words = set(stopwords.words('english'))
+    
+    # Tokenize and clean
+    tokens = word_tokenize(text.lower())
+    cleaned_tokens = [
+        lemmatizer.lemmatize(token) for token in tokens
+        if token.isalnum() and token not in stop_words and len(token) > 1
     ]
-    return " ".join(tokens)
+    return " ".join(cleaned_tokens)
 
 
 def extract_skills(text):
@@ -84,12 +81,6 @@ def extract_skills(text):
         pattern = r'\b' + re.escape(skill) + r'\b'
         if re.search(pattern, text_lower):
             found_skills.add(skill)
-
-    # Also use spaCy NER to find organization/product names that may be technologies
-    doc = nlp(text)
-    for ent in doc.ents:
-        if ent.label_ in ("ORG", "PRODUCT") and ent.text.lower() in TECH_SKILLS:
-            found_skills.add(ent.text.lower())
 
     return sorted(found_skills)
 
@@ -128,22 +119,22 @@ def detect_education(text):
 
 
 def extract_keywords_from_job(job_desc):
-    """Extract important keywords from job description using NLTK + spaCy."""
-    # Use spaCy to get non-stop lemmatized tokens
-    doc = nlp(job_desc.lower())
+    """Extract important keywords from job description using NLTK."""
+    tokens = word_tokenize(job_desc.lower())
+    stop_words = set(stopwords.words('english'))
+    
+    # Filter stopwords and short tokens
+    filtered_tokens = [t for t in tokens if t.isalnum() and t not in stop_words and len(t) > 2]
+    
+    # POS Tagging
+    tagged = nltk.pos_tag(filtered_tokens)
+    
+    lemmatizer = WordNetLemmatizer()
     keywords = set()
-
-    for token in doc:
-        if (not token.is_stop and not token.is_punct and not token.is_space
-                and len(token.text) > 2 and token.pos_ in ("NOUN", "PROPN", "ADJ", "VERB")):
-            keywords.add(token.lemma_)
-
-    # Also extract noun chunks
-    for chunk in doc.noun_chunks:
-        cleaned = chunk.text.strip()
-        if len(cleaned) > 2:
-            keywords.add(cleaned)
-
+    for word, tag in tagged:
+        if tag.startswith('NN') or tag.startswith('JJ') or tag.startswith('VB'):
+            keywords.add(lemmatizer.lemmatize(word))
+            
     return sorted(keywords)
 
 
@@ -174,38 +165,76 @@ def get_recommendation(overall_score):
         return {"label": "Weak Match", "color": "#ef4444", "emoji": "🔴"}
 
 
+# ─── Custom Pure-Python TF-IDF Implementation ───
+
+def get_tokens_and_bigrams(text):
+    tokens = text.split()
+    bigrams = [f"{tokens[i]} {tokens[i+1]}" for i in range(len(tokens)-1)]
+    return tokens + bigrams
+
+def compute_tf(text):
+    tokens = get_tokens_and_bigrams(text)
+    tf_dict = Counter(tokens)
+    for word in tf_dict:
+        tf_dict[word] = 1 + math.log(tf_dict[word]) # Sublinear TF
+    return tf_dict
+
+def compute_idf(documents):
+    n = len(documents)
+    idf_dict = {}
+    all_tokens_lists = [set(get_tokens_and_bigrams(doc)) for doc in documents]
+    all_unique_tokens = set([token for doc in all_tokens_lists for token in doc])
+    
+    for token in all_unique_tokens:
+        count = sum(1 for doc_tokens in all_tokens_lists if token in doc_tokens)
+        idf_dict[token] = math.log((1 + n) / (1 + count)) + 1 # scikit-learn smooth_idf style
+    return idf_dict
+
+def get_tfidf_vector(tf, idf, vocab):
+    vector = []
+    for word in vocab:
+        vector.append(tf.get(word, 0) * idf.get(word, 0))
+    # Normalize (L2)
+    norm = math.sqrt(sum(v*v for v in vector))
+    if norm > 0:
+        vector = [v/norm for v in vector]
+    return vector
+
+def cosine_similarity_vectors(v1, v2):
+    return sum(a*b for a, b in zip(v1, v2))
+
+
 def rank_resumes(job_desc, resumes, resume_names=None):
-    """Main ranking function with full NLP analysis."""
+    """Main ranking function with lightweight NLP analysis."""
     start_time = time.time()
 
     if resume_names is None:
         resume_names = [f"Resume {i+1}" for i in range(len(resumes))]
 
-    # Preprocess texts with spaCy
-    job_processed = preprocess_spacy(job_desc)
-    resumes_processed = [preprocess_spacy(r) for r in resumes]
+    # Preprocess texts
+    job_processed = preprocess_text(job_desc)
+    resumes_processed = [preprocess_text(r) for r in resumes]
+
+    # Calculate Custom TF-IDF vectors
+    all_docs = [job_processed] + resumes_processed
+    idf_dict = compute_idf(all_docs)
+    vocab = sorted(list(idf_dict.keys()))
+    
+    job_tf = compute_tf(job_processed)
+    job_vector = get_tfidf_vector(job_tf, idf_dict, vocab)
 
     # Extract job keywords
     job_keywords = extract_keywords_from_job(job_desc)
     job_skills = extract_skills(job_desc)
 
-    # Enhanced TF-IDF with bigrams and sublinear TF
-    vectorizer = TfidfVectorizer(
-        ngram_range=(1, 2),
-        sublinear_tf=True,
-        max_features=5000,
-        stop_words='english'
-    )
-    all_text = [job_processed] + resumes_processed
-    tfidf_matrix = vectorizer.fit_transform(all_text)
-    job_vector = tfidf_matrix[0]
-
     results = []
     for i in range(len(resumes)):
         resume_text = resumes[i]
 
-        # 1. TF-IDF cosine similarity
-        tfidf_score = cosine_similarity(job_vector, tfidf_matrix[i + 1])[0][0]
+        # 1. Custom TF-IDF cosine similarity
+        resume_tf = compute_tf(resumes_processed[i])
+        resume_vector = get_tfidf_vector(resume_tf, idf_dict, vocab)
+        tfidf_score = cosine_similarity_vectors(job_vector, resume_vector)
 
         # 2. Skills analysis
         resume_skills = extract_skills(resume_text)
@@ -277,6 +306,6 @@ def rank_resumes(job_desc, resumes, resume_names=None):
             "processing_time_seconds": processing_time,
             "job_skills_detected": job_skills,
             "job_keywords_count": len(job_keywords),
-            "model_info": "TF-IDF (bigram, sublinear) + spaCy NLP + NLTK"
+            "model_info": "TF-IDF (Custom) + NLTK (Lightweight Vercel Mode)"
         }
     }

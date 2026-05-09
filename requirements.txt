@@ -1,5 +1,3 @@
 Flask
 flask-cors
-spacy
 nltk
-scikit-learn
