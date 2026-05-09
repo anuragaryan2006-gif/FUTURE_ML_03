@@ -7,18 +7,21 @@ app = Flask(__name__)
 CORS(app)
 
 
+@app.route("/api/health", methods=["GET"])
 @app.route("/health", methods=["GET"])
 def health():
     """Health check endpoint."""
     return jsonify({"status": "ok", "message": "Resume Screening API is running"})
 
 
+@app.route("/api/skills", methods=["GET"])
 @app.route("/skills", methods=["GET"])
 def get_skills():
     """Return the list of recognized skills for frontend autocomplete."""
     return jsonify({"skills": sorted(TECH_SKILLS)})
 
 
+@app.route("/api/analyze", methods=["POST"])
 @app.route("/analyze", methods=["POST"])
 def analyze():
     """Analyze and rank resumes against a job description."""

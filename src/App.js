@@ -223,7 +223,7 @@ function App() {
     setError("");
 
     try {
-      const response = await axios.post("http://127.0.0.1:5000/analyze", {
+      const response = await axios.post("/api/analyze", {
         job_description: jobDesc,
         resumes: validResumes.map(r => r.text),
         resume_names: validResumes.map(r => r.name || "Unnamed"),
